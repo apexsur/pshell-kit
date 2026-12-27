@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The toolkit of pShellMaterial's apps: what an app is, how its items look, and a window of its own on
+//! The toolkit of pShell's apps: what an app is, how its items look, and a window of its own on
 //! any other Linux desktop.
 
 pub mod app;

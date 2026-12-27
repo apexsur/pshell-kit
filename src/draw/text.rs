@@ -3,6 +3,7 @@
 
 use crate::draw::surface::Surface;
 use std::path::PathBuf;
+use std::sync::Arc;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content, image::Image};
 use swash::shape::ShapeContext;
 use swash::zeno::{Format, Vector};
@@ -12,17 +13,30 @@ use swash::{CacheKey, FontDataRef, FontRef, StringId};
 pub enum Weight {
     Regular,
     Medium,
+    /// Titles and large numbers: heavier, and set closer together.
+    Strong,
+}
+impl Weight {
+    /// How much closer the letters are, in parts of their size.
+    fn tight(self) -> f32 {
+        match self {
+            Weight::Strong => 0.024,
+            Weight::Medium => 0.006,
+            Weight::Regular => 0.0,
+        }
+    }
 }
 
 struct Font {
-    data: Vec<u8>,
+    /// Shared, as one file may hold all of them.
+    data: Arc<Vec<u8>>,
     /// Which one, in a file with several.
     index: usize,
     key: CacheKey,
 }
 
 pub struct Text {
-    fonts: [Font; 2],
+    fonts: [Font; 3],
     /// Colour pictures for what the letters' font has no shape for, if one is installed.
     emoji: Option<Font>,
     shape: ShapeContext,
@@ -40,23 +54,46 @@ pub struct Line {
     weight: Weight,
 }
 
-/// A font the shell can use, the best first. Distributions put them in different folders.
-fn find(name: &str) -> Option<Vec<u8>> {
-    find_one(&[
-        format!("Inter-{name}.otf"),
-        format!("Inter-{name}.ttf"),
+/// The fonts the shell can use for a weight, the best first.
+fn wanted(name: &str) -> Vec<String> {
+    let mut l = vec![format!("Inter-{name}.otf"), format!("Inter-{name}.ttf")];
+    if name == "SemiBold" {
+        // Rather one of another family's than none at all, but the same letters first.
+        l.extend(["Inter-Bold.otf", "Inter-Bold.ttf"].map(String::from));
+    }
+    l.extend([
         "Inter.ttc".into(),
         format!("NotoSans-{name}.ttf"),
         format!("NotoSans-{name}.otf"),
-        "NotoSans-Regular.ttf".into(),
-        "DejaVuSans.ttf".into(),
-        "LiberationSans-Regular.ttf".into(),
-        "Arial.ttf".into(),
-    ])
+    ]);
+    if name == "SemiBold" {
+        l.extend(
+            [
+                "Inter-Medium.otf",
+                "Inter-Medium.ttf",
+                "NotoSans-Bold.ttf",
+                "NotoSans-Medium.ttf",
+                "DejaVuSans-Bold.ttf",
+                "LiberationSans-Bold.ttf",
+                "Arial Bold.ttf",
+            ]
+            .map(String::from),
+        );
+    }
+    l.extend(
+        [
+            "NotoSans-Regular.ttf",
+            "DejaVuSans.ttf",
+            "LiberationSans-Regular.ttf",
+            "Arial.ttf",
+        ]
+        .map(String::from),
+    );
+    l
 }
 
-/// The first of these files found in the font folders.
-fn find_one(wanted: &[String]) -> Option<Vec<u8>> {
+/// Every file in the font folders. Distributions put them in different places.
+fn installed() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -71,36 +108,54 @@ fn find_one(wanted: &[String]) -> Option<Vec<u8>> {
         "/run/current-system/sw/share/X11/fonts".into(),
         "/System/Library/Fonts/Supplemental".into(),
     ]);
-    let mut best: Option<(usize, PathBuf)> = None;
+    let mut all = vec![];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            let p = e.path();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
-                dirs.push(p);
-            } else if let Some(i) = wanted
-                .iter()
-                .position(|w| e.file_name() == w.as_str())
-                .filter(|i| best.as_ref().is_none_or(|b| *i <= b.0))
-            {
-                best = Some((i, p));
+                dirs.push(e.path());
+            } else {
+                all.push(e.path());
             }
         }
     }
-    std::fs::read(best?.1).ok()
+    all
+}
+
+/// The first of these files that is there. Where one is there twice, the one from the folder looked in last.
+fn first(all: &[PathBuf], wanted: &[String]) -> Option<PathBuf> {
+    wanted.iter().find_map(|w| {
+        all.iter()
+            .rev()
+            .find(|p| p.file_name().is_some_and(|n| n == w.as_str()))
+            .cloned()
+    })
 }
 
 impl Text {
     pub fn new() -> Result<Text, String> {
-        let load = |name: &str| {
-            let data =
-                find(name).ok_or("no font found: install Inter, Noto Sans or DejaVu Sans")?;
-            let named = |f: &FontRef| {
+        let all = installed();
+        let mut read: Vec<(PathBuf, Arc<Vec<u8>>)> = vec![];
+        let mut load = |name: &str| {
+            let path = first(&all, &wanted(name))
+                .ok_or("no font found: install Inter, Noto Sans or DejaVu Sans")?;
+            let data = match read.iter().find(|r| r.0 == path) {
+                Some(r) => r.1.clone(),
+                None => {
+                    let d = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    read.push((path, Arc::new(d)));
+                    read[read.len() - 1].1.clone()
+                }
+            };
+            let named = |f: &FontRef, name: &str| {
                 f.localized_strings()
                     .find_by_id(StringId::Full, None)
                     .is_some_and(|s| s.chars().eq(format!("Inter {name}").chars()))
             };
             let index = FontDataRef::new(&data)
-                .and_then(|d| d.fonts().position(|f| named(&f)))
+                .and_then(|d| {
+                    d.fonts()
+                        .position(|f| named(&f, name) || named(&f, &name.replace("iB", "i B")))
+                })
                 .unwrap_or(0);
             let key = FontRef::from_index(&data, index)
                 .ok_or("the font can't be read")?
@@ -108,12 +163,17 @@ impl Text {
             Ok::<_, String>(Font { data, index, key })
         };
         // Noto's colour emoji, as Android has; Twemoji where that is what is installed.
-        let emoji = find_one(&[
-            "NotoColorEmoji.ttf".into(),
-            "Twemoji.ttf".into(),
-            "TwitterColorEmoji-SVGinOT.ttf".into(),
-        ])
-        .or_else(|| std::env::var_os("PSHELL_EMOJI").and_then(|p| std::fs::read(p).ok()))
+        let emoji = first(
+            &all,
+            &[
+                "NotoColorEmoji.ttf".into(),
+                "Twemoji.ttf".into(),
+                "TwitterColorEmoji-SVGinOT.ttf".into(),
+            ],
+        )
+        .or_else(|| std::env::var_os("PSHELL_EMOJI").map(PathBuf::from))
+        .and_then(|p| std::fs::read(p).ok())
+        .map(Arc::new)
         .and_then(|data| {
             let key = FontRef::from_index(&data, 0)?.key;
             Some(Font {
@@ -123,7 +183,7 @@ impl Text {
             })
         });
         Ok(Text {
-            fonts: [load("Regular")?, load("Medium")?],
+            fonts: [load("Regular")?, load("Medium")?, load("SemiBold")?],
             emoji,
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
@@ -136,7 +196,7 @@ impl Text {
         self.emoji.is_some()
     }
 
-    fn font(fonts: &[Font; 2], w: Weight) -> FontRef<'_> {
+    fn font(fonts: &[Font; 3], w: Weight) -> FontRef<'_> {
         Self::of(&fonts[w as usize])
     }
     fn of(f: &Font) -> FontRef<'_> {
@@ -233,6 +293,7 @@ impl Text {
 
     fn shaped(&mut self, text: &str, size: f32, weight: Weight) -> Line {
         let (mut glyphs, mut x) = (Vec::new(), 0.0);
+        let less = size * weight.tight();
         for (part, emoji) in self.runs(text, weight) {
             let font = match (&self.emoji, emoji) {
                 (Some(e), true) => Self::of(e),
@@ -244,8 +305,15 @@ impl Text {
                 for g in c.glyphs {
                     glyphs.push((g.id, x + g.x, emoji));
                     x += g.advance;
+                    // Marks above a letter take no room, and nothing off either.
+                    if g.advance > 0.0 && !emoji {
+                        x -= less;
+                    }
                 }
             });
+        }
+        if !glyphs.is_empty() {
+            x += less;
         }
         Line {
             glyphs,
@@ -339,6 +407,30 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_set_closer() {
+        let mut t = Text::new().unwrap();
+        // Two letters are one gap closer than each by itself.
+        let w = |t: &mut Text, s: &str| t.line(s, 40.0, Weight::Strong, f32::MAX).width;
+        let (h, all) = (w(&mut t, "H"), w(&mut t, "HHH"));
+        assert!((h * 3.0 - all - 2.0 * 0.96).abs() < 0.2, "{h} {all}");
+        assert_eq!(w(&mut t, ""), 0.0);
+        let l = |t: &mut Text, s: &str| t.line(s, 40.0, Weight::Regular, f32::MAX).width;
+        assert!((l(&mut t, "HHH") - 3.0 * l(&mut t, "H")).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_best_font_wins_wherever_it_is() {
+        let all: Vec<PathBuf> = ["/a/Arial.ttf", "/a/Inter-Medium.otf", "/b/DejaVuSans.ttf"]
+            .map(PathBuf::from)
+            .into();
+        let of = |n: &str| first(&all, &wanted(n)).unwrap();
+        assert_eq!(of("Medium"), PathBuf::from("/a/Inter-Medium.otf"));
+        assert_eq!(of("SemiBold"), PathBuf::from("/a/Inter-Medium.otf"));
+        assert_eq!(of("Regular"), PathBuf::from("/b/DejaVuSans.ttf"));
+        assert!(first(&all[..0], &wanted("Regular")).is_none());
+    }
 
     /// Needs an emoji font: Noto Color Emoji, or one named by PSHELL_EMOJI.
     #[test]

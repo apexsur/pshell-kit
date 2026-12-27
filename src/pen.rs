@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Measures and draws the items of a [`View`](crate::app::View), and says where they can be touched.
 
-use crate::app::{Cell, End, Item, Look, Msg, Row};
+use crate::app::{Cell, End, Item, Look, Msg, Row, View};
 use crate::draw::icons;
-use crate::draw::surface::{Rect, Surface, color};
+use crate::draw::steel;
+use crate::draw::surface::{Rect, Surface};
 use crate::draw::text::{Text, Weight};
 use crate::draw::theme::Theme;
 
@@ -28,6 +29,19 @@ pub struct Hit {
 }
 
 pub const PAD: f32 = 18.0;
+/// Between two items, and between rows of one card, which have a line between them instead.
+pub const GAP: f32 = 10.0;
+/// How round a card is.
+pub const ROUND: f32 = 24.0;
+
+/// How tall the title is, for a page `high` dp tall: the first page of an app has a large one, where there
+/// is room.
+pub fn head(v: &View, high: f32) -> f32 {
+    if large(v, high) { 96.0 } else { 64.0 }
+}
+fn large(v: &View, high: f32) -> bool {
+    !v.back && v.picture.is_none() && high >= 480.0
+}
 
 /// Draws items. Measures first, so that both can't disagree.
 pub struct Pen<'a> {
@@ -39,7 +53,12 @@ pub struct Pen<'a> {
     pub f: f32,
     pub focus: Option<u16>,
     pub cursor: usize,
+    /// How far on the next switch is drawn, while it is on its way.
+    pub knob: Option<f32>,
 }
+
+/// The plate a row's symbol lies on.
+const BADGE: f32 = 38.0;
 
 pub fn solid(c: u32) -> u32 {
     0xff00_0000 | c
@@ -49,18 +68,164 @@ impl Pen<'_> {
     pub fn px(&self, v: f32) -> i32 {
         (v * self.k).round() as i32
     }
-    pub fn looks(&self, l: Look, on: bool) -> (Option<u32>, u32) {
-        let t = self.t;
+    /// Draws what something with this look lies on, and says which colour its text has. `card` is for what is
+    /// as light as other cards when it is neither on nor first.
+    pub fn face(&self, s: &mut Surface, r: Rect, radius: f32, l: Look, on: bool) -> u32 {
+        let (t, k) = (self.t, self.k);
         match l {
-            _ if on => (Some(t.primary), t.on_primary),
-            Look::Plain => (None, t.text),
-            Look::Quiet => (None, t.primary),
-            Look::Tonal => (Some(t.secondary_container), t.on_secondary_container),
-            Look::Filled => (Some(t.primary), t.on_primary),
-            Look::Danger => (Some(0xba1a1a), 0xffffff),
-            Look::Faint => (None, mix(t.surface, t.text_dim, 0.55)),
+            _ if on => {
+                steel::raised(s, r, radius, t, k);
+                t.on_primary
+            }
+            Look::Plain => t.text,
+            Look::Quiet => t.primary,
+            Look::Tonal => {
+                steel::plate(s, r, [radius; 4], t.container_high, t, k);
+                t.text
+            }
+            Look::Filled => {
+                steel::raised(s, r, radius, t, k);
+                t.on_primary
+            }
+            Look::Danger => {
+                let red = [0xe8584c, 0xc93a30, 0x9d231c];
+                steel::metal(s, r, [radius; 4], red, false, k);
+                0xffffff
+            }
+            Look::Faint => mix(t.surface, t.text_dim, 0.62),
         }
     }
+
+    /// The title of a page and the buttons beside it. Says where those can be touched; `paint` as in
+    /// [`Pen::draw`]. `more` is a button of the window's own, at the far right.
+    pub fn bar(
+        &mut self,
+        s: &mut Surface,
+        v: &View,
+        area: Rect,
+        pad: i32,
+        more: Option<&str>,
+        paint: bool,
+    ) -> (Vec<Hit>, Option<Rect>) {
+        let large = large(v, area.h as f32 / self.k);
+        let dark = v.picture.is_some();
+        let ink = if dark { 0xffffff } else { self.t.text };
+        // Large, the buttons are above and beside it; small, all in one line.
+        let mid = area.y + self.px(if large { 44.0 } else { 32.0 });
+        let (d, gap) = (self.px(40.0), self.px(8.0));
+        let mut hits = vec![];
+        // Easier to hit than they look.
+        let place = |x: i32| Rect::new(x - gap / 2, mid - d / 2 - gap / 2, d + gap, d + gap);
+        let mut hit = |x: i32, what: What| {
+            hits.push(Hit {
+                r: place(x),
+                what,
+                body: false,
+                radius: (d + gap) as f32 / 2.0,
+            })
+        };
+        let mut x = area.x + pad;
+        if v.back {
+            if paint {
+                self.round_button(s, "arrow_back", x + d / 2, mid, ink, dark);
+            }
+            hit(x, What::Back);
+            x += d + self.px(14.0);
+        }
+        let mut right = area.x + area.w - pad;
+        let mut own = None;
+        if let Some(g) = more {
+            right -= d;
+            if paint {
+                self.round_button(s, g, right + d / 2, mid, ink, dark);
+            }
+            own = Some(place(right));
+            right -= gap;
+        }
+        for (g, m) in v.actions.iter().rev() {
+            right -= d;
+            if paint {
+                self.round_button(s, g, right + d / 2, mid, ink, dark);
+            }
+            hit(right, What::Tap(*m));
+            right -= gap;
+        }
+        if paint {
+            let (size, base) = if large {
+                (34.0, area.y + self.px(46.0) + (12.0 * self.f) as i32)
+            } else {
+                (22.0, mid + (8.0 * self.f) as i32)
+            };
+            let x = if large { x + self.px(4.0) } else { x };
+            self.say(
+                s,
+                x,
+                base,
+                right - x - self.px(4.0),
+                size,
+                &v.title,
+                ink,
+                Weight::Strong,
+                false,
+            );
+        }
+        (hits, own)
+    }
+
+    fn round_button(&self, s: &mut Surface, glyph: &str, x: i32, y: i32, ink: u32, dark: bool) {
+        let d = self.px(40.0);
+        let r = Rect::new(x - d / 2, y - d / 2, d, d);
+        if !dark {
+            let face = self.t.container_high;
+            steel::plate(s, r, [d as f32 / 2.0; 4], face, self.t, self.k);
+        }
+        self.glyph(s, glyph, if dark { 24.0 } else { 20.0 }, x, y, ink);
+    }
+
+    /// A symbol and a line where there is nothing to list.
+    pub fn nothing(&mut self, s: &mut Surface, glyph: &str, text: &str, r: Rect) {
+        let (cx, cy) = (r.x + r.w / 2, r.y + r.h * 2 / 5);
+        let d = self.px(92.0);
+        let at = Rect::new(cx - d / 2, cy - self.px(68.0), d, d);
+        let face = self.t.container_high;
+        steel::plate(s, at, [d as f32 * 0.32; 4], face, self.t, self.k);
+        self.glyph(s, glyph, 42.0, cx, at.y + d / 2, self.t.text);
+        let (y, ink) = (cy + self.px(56.0), self.t.text_dim);
+        self.say(s, r.x, y, r.w, 16.0, text, ink, Weight::Regular, true);
+    }
+
+    /// The button that floats over a page. Its shadow needs 8 dp around it.
+    pub fn floating(&self, s: &mut Surface, glyph: &str, r: Rect) {
+        let (k, t) = (self.k, self.t);
+        let radius = r.h as f32 / 2.0;
+        s.shadow(r, radius, 8.0 * k, (3.0 * k) as i32, 0.45);
+        steel::lit(s, r, [radius; 4], t, k);
+        self.glyph(s, glyph, 26.0, r.x + r.w / 2, r.y + r.h / 2, t.on_primary);
+    }
+
+    /// The card that asks something, over a page that has gone dark behind it.
+    pub fn sheet(&self, s: &mut Surface, r: Rect) {
+        let (k, t) = (self.k, self.t);
+        s.shadow(r, 30.0 * k, 24.0 * k, (10.0 * k) as i32, 0.5);
+        let face = if t.dark { t.container_high } else { t.plate };
+        steel::plate(s, r, [30.0 * k; 4], face, t, k);
+    }
+
+    /// A symbol on a small plate of its own, as rows start with.
+    pub fn badge(&self, s: &mut Surface, glyph: &str, r: Rect, on: bool) {
+        let (k, t) = (self.k, self.t);
+        let radius = r.h as f32 * 0.32;
+        let ink = if on {
+            steel::lit(s, r, [radius; 4], t, k);
+            t.on_primary
+        } else {
+            steel::plate(s, r, [radius; 4], t.container_highest, t, k);
+            t.text
+        };
+        let size = r.h as f32 / k * 0.54;
+        self.glyph(s, glyph, size, r.x + r.w / 2, r.y + r.h / 2, ink);
+    }
+
     pub fn say(
         &mut self,
         s: &mut Surface,
@@ -88,27 +253,27 @@ impl Pen<'_> {
         let g = icons::glyph(name, self.px(size), ink);
         s.draw(&g, g.bounds(), mx - g.w / 2, my - g.h / 2, 1.0);
     }
-    pub fn picture(&self, s: &mut Surface, p: &Surface, r: Rect, radius: f32, back: u32) {
-        let c = if (p.w, p.h) == (r.w, r.h) {
+    pub fn picture(&self, s: &mut Surface, p: &Surface, r: Rect, radius: f32) {
+        let mut c = if (p.w, p.h) == (r.w, r.h) {
             p.clone()
         } else {
             p.covering(r.w, r.h)
         };
-        s.draw(&c, c.bounds(), r.x, r.y, 1.0);
         if radius > 0.0 {
-            corners(s, r, radius, solid(back));
+            c.cut_corners(c.bounds(), radius);
         }
+        s.draw(&c, c.bounds(), r.x, r.y, 1.0);
     }
 
     pub fn chips(&mut self, list: &[(String, bool, Msg)], w: i32) -> (Vec<Rect>, i32) {
         let (h, gap) = (self.px(40.0), self.px(8.0));
         let (mut x, mut y, mut out) = (0, 0, vec![]);
-        for (name, on, _) in list {
+        for (name, ..) in list {
             let cw = (self
                 .text
                 .line(name, 14.0 * self.f, Weight::Medium, w as f32)
                 .width as i32
-                + self.px(if *on { 50.0 } else { 32.0 }))
+                + self.px(34.0))
             .min(w);
             if x > 0 && x + cw > w {
                 (x, y) = (0, y + h + gap);
@@ -125,7 +290,7 @@ impl Pen<'_> {
             return (
                 vec![(0, text.len())],
                 step,
-                self.px(56.0).max(step + self.px(20.0)),
+                self.px(54.0).max(step + self.px(20.0)),
             );
         }
         let l = self
@@ -137,21 +302,24 @@ impl Pen<'_> {
 
     pub fn height(&mut self, it: &Item, w: i32) -> i32 {
         match it {
-            Item::Head(_) => self.px(16.0) + (26.0 * self.f) as i32,
+            Item::Head(_) => self.px(20.0) + (28.0 * self.f) as i32,
             Item::Text { text, size, .. } => {
                 self.text
-                    .wrap(text, size * self.f, Weight::Regular, w as f32)
+                    .wrap(text, size * self.f, big(*size), w as f32)
                     .len() as i32
                     * (size * 1.4 * self.f) as i32
                     + self.px(12.0)
             }
             Item::Row(r) if r.tall && !r.sub.is_empty() => {
-                let side = if r.glyph.is_empty() { 0.0 } else { 38.0 }
-                    + if matches!(r.end, End::None) {
-                        0.0
-                    } else {
-                        60.0
-                    };
+                let side = if r.glyph.is_empty() {
+                    0.0
+                } else {
+                    BADGE + 10.0
+                } + if matches!(r.end, End::None) {
+                    0.0
+                } else {
+                    60.0
+                };
                 let n = self
                     .text
                     .wrap(
@@ -161,16 +329,16 @@ impl Pen<'_> {
                         (w - 2 * self.px(PAD) - self.px(side)) as f32,
                     )
                     .len() as i32;
-                self.px(68.0).max((48.0 * self.f) as i32 + self.px(18.0))
+                self.px(72.0).max((48.0 * self.f) as i32 + self.px(20.0))
                     + (n - 1) * (18.0 * self.f) as i32
             }
             Item::Row(r) => {
                 let lines = if r.sub.is_empty() { 30.0 } else { 48.0 };
-                self.px(if r.sub.is_empty() { 56.0 } else { 68.0 })
-                    .max((lines * self.f) as i32 + self.px(18.0))
+                self.px(if r.sub.is_empty() { 60.0 } else { 72.0 })
+                    .max((lines * self.f) as i32 + self.px(20.0))
             }
-            Item::Slide { title, .. } if title.is_empty() => self.px(72.0),
-            Item::Slide { .. } => self.px(96.0).max((24.0 * self.f) as i32 + self.px(68.0)),
+            Item::Slide { title, .. } if title.is_empty() => self.px(74.0),
+            Item::Slide { .. } => self.px(100.0).max((24.0 * self.f) as i32 + self.px(72.0)),
             Item::Chips { title, list } => {
                 if title.is_empty() {
                     self.chips(list, w).1 + self.px(8.0)
@@ -201,7 +369,7 @@ impl Pen<'_> {
                 (rows * (h + g) - g).max(0)
             }
             Item::Buttons(_) => self.px(56.0),
-            Item::Meter(_) => self.px(20.0),
+            Item::Meter(_) => self.px(26.0),
             Item::Bubble { text, .. } => {
                 let max = w * 3 / 4 - self.px(32.0);
                 self.text
@@ -212,9 +380,9 @@ impl Pen<'_> {
                     + self.px(26.0)
             }
             Item::Gap(h) => self.px(*h),
-            Item::Art { big: false, .. } => self.px(64.0),
+            Item::Art { big: false, .. } => self.px(76.0),
             Item::Art { big: true, .. } => self.px(220.0),
-            Item::Hero { .. } => self.px(250.0),
+            Item::Hero { .. } => self.px(232.0),
             Item::Tiles(l) => (l.len() as i32 + 1) / 2 * self.px(124.0),
         }
     }
@@ -231,12 +399,12 @@ impl Pen<'_> {
         paint: bool,
     ) {
         let t = self.t;
-        let (big, small) = (self.px(20.0) as f32, self.px(4.0) as f32);
-        let (a, b) = (
-            if ends.0 { big } else { small },
-            if ends.1 { big } else { small },
-        );
+        let k = self.k;
+        let round = ROUND * k;
         let pad = self.px(PAD);
+        // The line between two rows of a card.
+        let thin = (k * 0.6).round().max(1.0) as i32;
+        let line = crate::draw::surface::color(t.text, if t.dark { 0.075 } else { 0.10 });
         let mut hit = |r: Rect, what: What, radius: f32| {
             hits.push(Hit {
                 r,
@@ -257,25 +425,18 @@ impl Pen<'_> {
                     let i = i as i32;
                     let c = Rect::new(r.x + i % 2 * (w + gap), r.y + i / 2 * (high + gap), w, high);
                     let pad = self.px(16.0);
-                    s.round(c, self.px(24.0) as f32, solid(t.container_high));
+                    steel::plate(s, c, [round; 4], t.plate, t, k);
                     let room = c.w - 2 * pad;
                     if let Some(v) = tile.meter {
                         let m = Rect::new(c.x + pad, c.y + pad + self.px(8.0), room, self.px(10.0));
-                        s.round(m, m.h as f32 / 2.0, solid(t.container_highest));
-                        let f = ((m.w as f32 * v.clamp(0.0, 1.0)) as i32).max(m.h);
-                        s.round(
-                            Rect::new(m.x, m.y, f, m.h),
-                            m.h as f32 / 2.0,
-                            solid(t.primary),
-                        );
+                        steel::meter(s, m, v, t, k);
                     } else {
-                        self.glyph(
+                        let d = self.px(36.0);
+                        self.badge(
                             s,
                             tile.glyph,
-                            28.0,
-                            c.x + pad + self.px(14.0),
-                            c.y + pad + self.px(14.0),
-                            t.text,
+                            Rect::new(c.x + pad, c.y + self.px(14.0), d, d),
+                            false,
                         );
                     }
                     self.say(
@@ -283,7 +444,7 @@ impl Pen<'_> {
                         c.x + pad,
                         c.y + self.px(74.0),
                         room,
-                        15.0,
+                        13.5,
                         &tile.title,
                         t.text_dim,
                         Weight::Regular,
@@ -292,95 +453,55 @@ impl Pen<'_> {
                     self.say(
                         s,
                         c.x + pad,
-                        c.y + self.px(100.0),
+                        c.y + self.px(98.0),
                         room,
                         19.0,
                         &tile.value,
                         t.text,
-                        Weight::Regular,
+                        Weight::Strong,
                         false,
                     );
                 }
             }
             Item::Hero { top, name, sub } => {
-                // The wallpaper's shapes in a rounded card, as OnePlus and Xiaomi start About.
+                // The wallpaper's blades in a card, the names above them.
                 let mut c = Surface::new(r.w, r.h);
-                c.clear(c.bounds(), solid(t.primary_container));
-                let w = r.w as f32;
-                for (size, x, y, lobes, depth, turn, rgb) in [
-                    (1.1, -0.25, 0.15, 9.0, 0.06, 8.0, t.tertiary_container),
-                    (0.8, 0.55, -0.35, 6.0, 0.1, 20.0, t.secondary_container),
-                    (0.5, 0.62, 0.55, 12.0, 0.05, 0.0, t.primary),
+                steel::blades(&mut c, t, 0.72, 0.17);
+                let (x, w) = (self.px(24.0), r.w - 2 * self.px(24.0));
+                for (y, size, text, ink, weight) in [
+                    (40.0, 15.0, top, t.text_dim, Weight::Medium),
+                    (78.0, 36.0, name, t.text, Weight::Strong),
+                    (104.0, 15.0, sub, t.text_dim, Weight::Regular),
                 ] {
-                    let i = icons::turned_cookie((w * size) as i32, lobes, depth, turn, rgb);
-                    c.draw(
-                        &i,
-                        i.bounds(),
-                        (w * x) as i32,
-                        (r.h as f32 * y) as i32,
-                        0.85,
-                    );
+                    self.say(&mut c, x, self.px(y), w, size, text, ink, weight, false);
                 }
-                let ink = t.on_primary_container;
-                let mid = r.h / 2;
-                self.say(
-                    &mut c,
-                    0,
-                    mid - self.px(48.0),
-                    r.w,
-                    18.0,
-                    top,
-                    ink,
-                    Weight::Medium,
-                    true,
-                );
-                self.say(
-                    &mut c,
-                    0,
-                    mid + self.px(14.0),
-                    r.w,
-                    44.0,
-                    name,
-                    ink,
-                    Weight::Medium,
-                    true,
-                );
-                self.say(
-                    &mut c,
-                    0,
-                    mid + self.px(52.0),
-                    r.w,
-                    18.0,
-                    sub,
-                    ink,
-                    Weight::Regular,
-                    true,
-                );
-                c.cut_corners(c.bounds(), self.px(28.0) as f32);
+                c.cut_corners(c.bounds(), round);
                 s.draw(&c, c.bounds(), r.x, r.y, 1.0);
+                steel::frame(s, r, round, t, k);
             }
             Item::Art { glyph, big } => {
-                let size = r.h;
-                let (back, ink) = (t.primary_container, t.on_primary_container);
-                let (bx, by) = if *big {
-                    (r.x + r.w / 2, r.y + size / 2)
+                let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+                let d = if *big {
+                    // The blades again, with the badge lying on them.
+                    let mut c = Surface::new(r.w, r.h);
+                    steel::blades(&mut c, t, 0.42, 0.17);
+                    c.cut_corners(c.bounds(), round);
+                    s.draw(&c, c.bounds(), r.x, r.y, 1.0);
+                    steel::frame(s, r, round, t, k);
+                    self.px(104.0)
                 } else {
-                    (r.x + size / 2, r.y + size / 2)
+                    self.px(60.0)
                 };
-                if *big {
-                    let small = size / 2;
-                    let c = icons::turned_cookie(small, 6.0, 0.1, 0.0, t.tertiary_container);
-                    s.draw(
-                        &c,
-                        c.bounds(),
-                        bx - size / 2 + size * 62 / 100,
-                        r.y - size / 50,
-                        1.0,
-                    );
-                }
-                let d = if *big { size * 9 / 10 } else { size };
-                let c = icons::turned_cookie(d, if *big { 12.0 } else { 9.0 }, 0.05, 0.0, back);
-                s.draw(&c, c.bounds(), bx - d / 2, by - d / 2, 1.0);
+                let at = Rect::new(
+                    if *big { cx - d / 2 } else { r.x + self.px(8.0) },
+                    cy - d / 2,
+                    d,
+                    d,
+                );
+                let radius = d as f32 * 0.30;
+                s.shadow(at, radius, 8.0 * k, self.px(4.0), 0.45);
+                steel::lit(s, at, [radius; 4], t, k);
+                let (cx, cy) = (at.x + d / 2, at.y + d / 2);
                 if *glyph == "logo" {
                     let form = if r.w > self.px(560.0) {
                         "tablet"
@@ -388,24 +509,23 @@ impl Pen<'_> {
                         "phone"
                     };
                     if let Some(logo) = self.logo {
-                        let l = logo(form, d * 66 / 100);
-                        s.draw(&l, l.bounds(), bx - l.w / 2, by - l.h / 2, 1.0);
+                        let l = logo(form, d * 70 / 100);
+                        s.draw(&l, l.bounds(), cx - l.w / 2, cy - l.h / 2, 1.0);
                     }
                 } else {
-                    let g = icons::glyph(glyph, if *big { d / 2 } else { self.px(32.0) }, ink);
-                    s.draw(&g, g.bounds(), bx - g.w / 2, by - g.h / 2, 1.0);
+                    self.glyph(s, glyph, d as f32 / k * 0.52, cx, cy, t.on_primary);
                 }
             }
             Item::Head(h) => {
                 self.say(
                     s,
                     r.x + self.px(4.0),
-                    r.y + r.h - self.px(10.0),
+                    r.y + r.h - self.px(11.0),
                     r.w,
-                    14.0,
+                    18.0,
                     h,
-                    t.primary,
-                    Weight::Medium,
+                    t.text,
+                    Weight::Strong,
                     false,
                 );
             }
@@ -422,7 +542,7 @@ impl Pen<'_> {
                 let ink = if *dim { t.text_dim } else { t.text };
                 for (i, (a, b)) in self
                     .text
-                    .wrap(text, size * self.f, Weight::Regular, r.w as f32)
+                    .wrap(text, size * self.f, big(*size), r.w as f32)
                     .into_iter()
                     .enumerate()
                 {
@@ -434,7 +554,7 @@ impl Pen<'_> {
                         *size,
                         text[a..b].trim_end(),
                         ink,
-                        Weight::Regular,
+                        big(*size),
                         *middle,
                     );
                 }
@@ -452,19 +572,22 @@ impl Pen<'_> {
                 } = row;
                 let mid = r.y + r.h / 2;
                 let mut right = r.x + r.w - pad;
+                let from = if pic.is_some() {
+                    self.px(72.0)
+                } else if glyph.is_empty() {
+                    pad
+                } else {
+                    self.px(PAD + BADGE + 10.0)
+                };
                 if paint {
-                    s.round_corners(
-                        r,
-                        [a, a, b, b],
-                        solid(if *on {
-                            t.secondary_container
-                        } else {
-                            t.container
-                        }),
-                    );
+                    let face = if *on { t.secondary_container } else { t.plate };
+                    steel::row(s, r, round, ends, face, t, k);
+                    if !ends.0 {
+                        s.fill(Rect::new(r.x + from, r.y, r.w - from - pad, thin), line);
+                    }
                 }
                 if let Some(m) = msg {
-                    hit(r, What::Tap(*m), small);
+                    hit(r, What::Tap(*m), 0.0);
                 }
                 match end {
                     End::None => {}
@@ -483,34 +606,18 @@ impl Pen<'_> {
                     }
                     End::Check(on) => {
                         if paint && *on {
-                            self.glyph(s, "check", 22.0, right - self.px(10.0), mid, t.primary);
+                            let d = self.px(24.0);
+                            let c = Rect::new(right - d, mid - d / 2, d, d);
+                            steel::lit(s, c, [d as f32 / 2.0; 4], t, k);
+                            self.glyph(s, "check", 16.0, c.x + d / 2, mid, t.on_primary);
                         }
                         right -= self.px(32.0);
                     }
                     End::Switch(on) => {
-                        let tr = Rect::new(
-                            right - self.px(48.0),
-                            mid - self.px(14.0),
-                            self.px(48.0),
-                            self.px(28.0),
-                        );
+                        let (w, h) = (self.px(50.0), self.px(30.0));
                         if paint {
-                            s.round(
-                                tr,
-                                tr.h as f32 / 2.0,
-                                solid(if *on { t.primary } else { t.container_highest }),
-                            );
-                            let d = self.px(if *on { 20.0 } else { 14.0 });
-                            let cx = if *on {
-                                tr.x + tr.w - self.px(14.0)
-                            } else {
-                                tr.x + self.px(14.0)
-                            };
-                            s.round(
-                                Rect::new(cx - d / 2, mid - d / 2, d, d),
-                                d as f32 / 2.0,
-                                solid(if *on { t.on_primary } else { t.text_dim }),
-                            );
+                            let v = self.knob.unwrap_or(*on as u8 as f32);
+                            steel::switch_at(s, Rect::new(right - w, mid - h / 2, w, h), v, t, k);
                         }
                         right -= self.px(60.0);
                     }
@@ -551,22 +658,20 @@ impl Pen<'_> {
                         self.picture(
                             s,
                             &p.0,
-                            Rect::new(r.x + self.px(12.0), mid - d / 2, d, d),
-                            self.px(8.0) as f32,
-                            if *on {
-                                t.secondary_container
-                            } else {
-                                t.container
-                            },
+                            Rect::new(r.x + self.px(14.0), mid - d / 2, d, d),
+                            self.px(13.0) as f32,
                         );
                     }
-                    x = r.x + self.px(70.0);
-                } else if !glyph.is_empty() {
-                    if paint {
-                        self.glyph(s, glyph, 22.0, x + self.px(11.0), mid, t.primary);
-                    }
-                    x += self.px(38.0);
+                } else if !glyph.is_empty() && paint {
+                    let d = self.px(BADGE);
+                    self.badge(
+                        s,
+                        glyph,
+                        Rect::new(r.x + self.px(14.0), mid - d / 2, d, d),
+                        *on,
+                    );
                 }
+                x += from - pad;
                 if paint {
                     let step = (18.0 * self.f) as i32;
                     let lines = if row.tall && !sub.is_empty() {
@@ -618,14 +723,17 @@ impl Pen<'_> {
                     r.x + pad,
                     r.y + r.h - self.px(58.0),
                     r.w - 2 * pad,
-                    self.px(44.0),
+                    self.px(42.0),
                 );
                 if paint {
-                    s.round_corners(r, [a, a, b, b], solid(t.container));
+                    steel::row(s, r, round, ends, t.plate, t, k);
+                    if !ends.0 {
+                        s.fill(Rect::new(r.x + pad, r.y, r.w - 2 * pad, thin), line);
+                    }
                     let l =
                         self.text
                             .line(shown, 14.0 * self.f, Weight::Regular, bar.w as f32 / 2.0);
-                    let base = r.y + self.px(10.0) + (16.0 * self.f) as i32;
+                    let base = r.y + self.px(13.0) + (16.0 * self.f) as i32;
                     self.text.draw(
                         s,
                         &l,
@@ -644,7 +752,7 @@ impl Pen<'_> {
                         Weight::Medium,
                         false,
                     );
-                    slider(s, bar, *value, glyph, t, t.container_highest, self.k);
+                    slider(s, bar, *value, glyph, t, k);
                 }
                 hit(bar, What::Slide(*msg), 0.0);
             }
@@ -654,7 +762,10 @@ impl Pen<'_> {
                 let mut y = r.y;
                 if !title.is_empty() {
                     if paint {
-                        s.round_corners(r, [a, a, b, b], solid(t.container));
+                        steel::row(s, r, round, ends, t.plate, t, k);
+                        if !ends.0 {
+                            s.fill(Rect::new(r.x + pad, r.y, r.w - 2 * pad, thin), line);
+                        }
                     }
                     y += self.px(14.0);
                     self.say(
@@ -674,22 +785,24 @@ impl Pen<'_> {
                 for ((name, on, m), c) in list.iter().zip(places) {
                     let c = Rect::new(r.x + pad + c.x, y + c.y, c.w, c.h);
                     if paint {
-                        let (back, ink) = if *on {
-                            (t.primary_container, t.on_primary_container)
+                        let radii = [c.h as f32 / 2.0; 4];
+                        let ink = if *on {
+                            steel::lit(s, c, radii, t, k);
+                            t.on_primary
                         } else {
-                            (t.container_highest, t.text)
+                            let face = if title.is_empty() {
+                                t.plate
+                            } else {
+                                t.container_highest
+                            };
+                            steel::plate(s, c, radii, face, t, k);
+                            t.text
                         };
-                        s.round(c, self.px(12.0) as f32, solid(back));
-                        let mut x = c.x;
-                        if *on {
-                            self.glyph(s, "check", 18.0, c.x + self.px(19.0), c.y + c.h / 2, ink);
-                            x += self.px(18.0);
-                        }
                         self.say(
                             s,
-                            x,
+                            c.x,
                             c.y + c.h / 2 + (5.0 * self.f) as i32,
-                            c.x + c.w - x,
+                            c.w,
                             14.0,
                             name,
                             ink,
@@ -697,7 +810,7 @@ impl Pen<'_> {
                             true,
                         );
                     }
-                    hit(c, What::Tap(*m), self.px(12.0) as f32);
+                    hit(c, What::Tap(*m), c.h as f32 / 2.0);
                 }
             }
             Item::Field {
@@ -717,8 +830,18 @@ impl Pen<'_> {
                     return;
                 }
                 let one = *lines <= 1;
+                let lit = self.focus == Some(*id);
                 if one {
-                    s.round(r, r.h as f32 / 2.0, solid(t.container_highest));
+                    let radius = r.h as f32 / 2.0;
+                    if lit {
+                        // A bright ring while it is being typed in.
+                        let m = (1.6 * k).round().max(1.0) as i32;
+                        steel::lit(s, r, [radius; 4], t, k);
+                        let i = Rect::new(r.x + m, r.y + m, r.w - 2 * m, r.h - 2 * m);
+                        s.round(i, radius - m as f32, solid(t.container_high));
+                    } else {
+                        steel::groove(s, r, radius, t, k);
+                    }
                 }
                 let shown = if *secret {
                     "•".repeat(text.chars().count())
@@ -737,7 +860,6 @@ impl Pen<'_> {
                 } else {
                     self.cursor
                 };
-                let lit = self.focus == Some(*id);
                 if text.is_empty() {
                     let base = if one {
                         r.y + r.h / 2 + (6.0 * self.f) as i32
@@ -837,7 +959,7 @@ impl Pen<'_> {
                 }
             }
             Item::Buttons(list) => {
-                let (h, gap) = (self.px(48.0), self.px(8.0));
+                let (h, gap) = (self.px(46.0), self.px(10.0));
                 let mut x = r.x + r.w;
                 for (name, look, m) in list.iter().rev() {
                     let w = self
@@ -855,19 +977,13 @@ impl Pen<'_> {
                 }
             }
             Item::Meter(v) => {
-                let h = self.px(6.0);
-                let m = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
-                s.round(m, h as f32 / 2.0, solid(t.container_highest));
-                s.round(
-                    Rect::new(
-                        m.x,
-                        m.y,
-                        ((m.w as f32 * v.clamp(0.0, 1.0)) as i32).max(h),
-                        h,
-                    ),
-                    h as f32 / 2.0,
-                    solid(t.primary),
-                );
+                // At the foot of the row it belongs to, without a line between them.
+                let h = self.px(8.0);
+                if paint {
+                    steel::row(s, r, round, ends, t.plate, t, k);
+                    let y = r.y + if ends.0 { (r.h - h) / 2 } else { 0 };
+                    steel::meter(s, Rect::new(r.x + pad, y, r.w - 2 * pad, h), *v, t, k);
+                }
             }
             Item::Bubble { text, mine, foot } => {
                 if !paint {
@@ -894,17 +1010,14 @@ impl Pen<'_> {
                     w,
                     rows.len() as i32 * step + self.px(20.0),
                 );
-                let (back, ink) = if *mine {
-                    (t.primary_container, t.on_primary_container)
+                let (o, i) = (self.px(20.0) as f32, self.px(6.0) as f32);
+                let ink = if *mine {
+                    steel::lit(s, b, [o, o, i, o], t, k);
+                    t.on_primary
                 } else {
-                    (t.container_high, t.text)
+                    steel::plate(s, b, [o, o, o, i], t.container_high, t, k);
+                    t.text
                 };
-                let (o, i) = (self.px(20.0) as f32, self.px(5.0) as f32);
-                s.round_corners(
-                    b,
-                    [o, o, if *mine { i } else { o }, if *mine { o } else { i }],
-                    solid(back),
-                );
                 for (n, (a, z)) in rows.iter().enumerate() {
                     self.say(
                         s,
@@ -938,10 +1051,7 @@ impl Pen<'_> {
     }
 
     pub fn button(&mut self, s: &mut Surface, name: &str, look: Look, b: Rect) {
-        let (back, ink) = self.looks(look, false);
-        if let Some(c) = back {
-            s.round(b, b.h as f32 / 2.0, solid(c));
-        }
+        let ink = self.face(s, b, b.h as f32 / 2.0, look, false);
         self.say(
             s,
             b.x,
@@ -957,8 +1067,8 @@ impl Pen<'_> {
 
     pub fn cell(&mut self, s: &mut Surface, c: &Cell, r: Rect) {
         let t = self.t;
-        let (back, ink) = self.looks(c.look, c.on && c.pic.is_none());
-        let radius = (self.px(18.0) as f32).min(r.h as f32 / 2.0);
+        let k = self.k;
+        let radius = (self.px(20.0) as f32).min(r.h as f32 / 2.0);
         let seen = !c.glyph.is_empty() || c.pic.is_some();
         if let Some(p) = &c.pic {
             let foot = if c.label.is_empty() {
@@ -966,17 +1076,42 @@ impl Pen<'_> {
             } else {
                 self.px(6.0) + (20.0 * self.f) as i32
             };
+            // A shape with nothing at its corners, such as a colour's: whole, and with a ring when it is chosen.
+            if p.0.px.first().is_some_and(|p| p >> 24 == 0) {
+                let room = r.w.min(r.h - foot);
+                let d = room.min(self.px(48.0));
+                let at = Rect::new(r.x + (r.w - d) / 2, r.y + (r.h - foot - d) / 2, d, d);
+                let m = if c.on { self.px(5.0) } else { 0 };
+                if c.on {
+                    let hole = Rect::new(at.x + m / 2, at.y + m / 2, d - m, d - m);
+                    s.round(at, d as f32 / 2.0, solid(t.text));
+                    s.round(hole, hole.w as f32 / 2.0, solid(t.surface));
+                }
+                self.picture(
+                    s,
+                    &p.0,
+                    Rect::new(at.x + m, at.y + m, d - 2 * m, d - 2 * m),
+                    0.0,
+                );
+                if foot > 0 {
+                    let (y, ink) = (
+                        r.y + r.h - self.px(6.0),
+                        if c.on { t.text } else { t.text_dim },
+                    );
+                    self.say(s, r.x, y, r.w, 13.0, &c.label, ink, Weight::Medium, true);
+                }
+                return;
+            }
             let m = if c.on { self.px(8.0) } else { 0 };
             self.picture(
                 s,
                 &p.0,
                 Rect::new(r.x + m, r.y + m, r.w - 2 * m, r.h - foot - 2 * m),
                 if foot > 0 || m > 0 {
-                    self.px(12.0) as f32
+                    self.px(16.0) as f32
                 } else {
-                    self.px(4.0) as f32
+                    self.px(8.0) as f32
                 },
-                t.surface,
             );
             if foot > 0 {
                 self.say(
@@ -993,11 +1128,8 @@ impl Pen<'_> {
             }
             if c.on {
                 let d = self.px(26.0);
-                s.round(
-                    Rect::new(r.x + self.px(4.0), r.y + self.px(4.0), d, d),
-                    d as f32 / 2.0,
-                    solid(t.primary),
-                );
+                let at = Rect::new(r.x + self.px(4.0), r.y + self.px(4.0), d, d);
+                steel::raised(s, at, d as f32 / 2.0, t, k);
                 self.glyph(
                     s,
                     "check",
@@ -1013,22 +1145,21 @@ impl Pen<'_> {
             // A file: its kind on a plate and its name below.
             let foot = self.px(6.0) + (20.0 * self.f) as i32;
             let p = Rect::new(r.x, r.y, r.w, r.h - foot);
-            s.round(
-                p,
-                self.px(12.0) as f32,
-                solid(if c.on {
-                    t.secondary_container
-                } else {
-                    t.container
-                }),
-            );
+            let round = [self.px(20.0) as f32; 4];
+            let ink = if c.on {
+                steel::lit(s, p, round, t, k);
+                t.on_primary
+            } else {
+                steel::plate(s, p, round, t.plate, t, k);
+                t.text
+            };
             self.glyph(
                 s,
                 if c.on { "check" } else { c.glyph },
-                34.0,
+                32.0,
                 p.x + p.w / 2,
                 p.y + p.h / 2,
-                t.primary,
+                ink,
             );
             self.say(
                 s,
@@ -1051,17 +1182,12 @@ impl Pen<'_> {
             let d = r.h.min(r.w);
             Rect::new(r.x + (r.w - d) / 2, r.y, d, d)
         };
-        if let Some(b) = back {
-            s.round(
-                p,
-                if card {
-                    radius
-                } else {
-                    p.h.min(p.w) as f32 / 2.0
-                },
-                solid(b),
-            );
-        }
+        let round = if card {
+            radius
+        } else {
+            p.h.min(p.w) as f32 / 2.0
+        };
+        let ink = self.face(s, p, round, c.look, c.on && c.pic.is_none());
         if seen {
             return self.glyph(s, c.glyph, 26.0, r.x + r.w / 2, r.y + r.h / 2, ink);
         }
@@ -1108,10 +1234,10 @@ impl Pen<'_> {
             size,
             &c.text,
             ink,
-            if c.look == Look::Faint {
-                Weight::Regular
-            } else {
-                Weight::Medium
+            match c.look {
+                Look::Faint => Weight::Regular,
+                _ if size > 20.0 => Weight::Strong,
+                _ => Weight::Medium,
             },
             true,
         );
@@ -1140,32 +1266,24 @@ impl Pen<'_> {
     }
 }
 
-/// Puts the background back over the corners of something square.
-pub fn corners(s: &mut Surface, r: Rect, radius: f32, back: u32) {
-    let n = radius.ceil() as i32;
-    for y in 0..n {
-        for x in 0..n {
-            let d = (radius - x as f32 - 0.5).hypot(radius - y as f32 - 0.5) - radius + 0.5;
-            if d <= 0.0 {
-                continue;
-            }
-            let c = color(back & 0xff_ffff, d.min(1.0));
-            for (px, py) in [
-                (r.x + x, r.y + y),
-                (r.x + r.w - 1 - x, r.y + y),
-                (r.x + x, r.y + r.h - 1 - y),
-                (r.x + r.w - 1 - x, r.y + r.h - 1 - y),
-            ] {
-                s.fill(Rect::new(px, py, 1, 1), c);
-            }
-        }
+/// Rows, sliders and chips next to each other look like one card.
+pub fn joins(i: &Item) -> bool {
+    matches!(i, Item::Row(_) | Item::Slide { .. } | Item::Meter(_))
+        || matches!(i, Item::Chips { title, .. } if !title.is_empty())
+}
+
+/// Large text is a title.
+fn big(size: f32) -> Weight {
+    if size >= 20.0 {
+        Weight::Strong
+    } else {
+        Weight::Regular
     }
 }
 
-/// Rows, sliders and chips next to each other look like one card.
-pub fn joins(i: &Item) -> bool {
-    matches!(i, Item::Row(_) | Item::Slide { .. })
-        || matches!(i, Item::Chips { title, .. } if !title.is_empty())
+/// How far below an item the next one starts, in dp: `last` when the card ends with it.
+pub fn gap(i: &Item, last: bool) -> f32 {
+    if joins(i) && !last { 0.0 } else { GAP }
 }
 
 pub fn ends_of(body: &[Item], i: usize) -> (bool, bool) {
@@ -1183,14 +1301,8 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// A rounded bar, filled as far as `v`, with a glyph at its start.
-pub fn slider(s: &mut Surface, r: Rect, v: f32, glyph: &str, t: &Theme, plain: u32, k: f32) {
-    s.round(r, r.h as f32 / 2.0, 0xff00_0000 | plain);
-    let w = r.h + ((r.w - r.h) as f32 * v.clamp(0.0, 1.0)) as i32;
-    s.round(
-        Rect::new(r.x, r.y, w, r.h),
-        r.h as f32 / 2.0,
-        0xff00_0000 | t.primary,
-    );
+pub fn slider(s: &mut Surface, r: Rect, v: f32, glyph: &str, t: &Theme, k: f32) {
+    steel::slider(s, r, r.h as f32 / 2.0, v, t, k);
     if !glyph.is_empty() {
         let g = icons::glyph(glyph, (22.0 * k) as i32, t.on_primary);
         s.draw(
