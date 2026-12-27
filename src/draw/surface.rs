@@ -65,7 +65,7 @@ pub fn color(rgb: u32, alpha: f32) -> u32 {
     scale(rgb & 0xff_ffff, full(a)) & 0xff_ffff | a << 24
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Surface {
     pub w: i32,
     pub h: i32,
@@ -139,7 +139,7 @@ impl Surface {
         let from = from.clip(&s.bounds());
         let r = Rect::new(x, y, from.w, from.h).clip(&self.bounds());
         let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
-        if a == 0 {
+        if a == 0 || r.empty() {
             return;
         }
         for yy in r.y..r.y + r.h {
@@ -163,6 +163,9 @@ impl Surface {
 
     /// Radii: top left, top right, bottom right, bottom left.
     pub fn round_corners(&mut self, r: Rect, radii: [f32; 4], c: u32) {
+        if r.empty() {
+            return;
+        }
         let most = r.w.min(r.h) as f32 / 2.0;
         let radii = radii.map(|v| v.clamp(0.0, most));
         let clip = r.clip(&self.bounds());
@@ -221,6 +224,20 @@ impl Surface {
                 if t > 0.0 {
                     self.dot(x, y, 0xff00_0000, t * t * (3.0 - 2.0 * t) * alpha);
                 }
+            }
+        }
+    }
+
+    /// A tint on what is there, and on nothing where nothing is: a finger on something with round corners.
+    pub fn sheen(&mut self, r: Rect, radius: f32, c: u32) {
+        let mut m = Surface::new(r.w, r.h);
+        m.round(m.bounds(), radius, c);
+        let clip = r.clip(&self.bounds());
+        for y in clip.y..clip.y + clip.h {
+            for x in clip.x..clip.x + clip.w {
+                let p = m.px[((y - r.y) * m.w + x - r.x) as usize];
+                let d = &mut self.px[(y * self.w + x) as usize];
+                *d = scale(p, full(*d >> 24)) + scale(*d, 256 - (p >> 24));
             }
         }
     }
@@ -344,17 +361,6 @@ impl Surface {
         }
     }
 
-    /// Makes round corners that are see-through outside.
-    /// A strongly blurred copy: made small, where averaging does the blurring, and smoothly large again.
-    pub fn blurred(&self) -> Surface {
-        let mut s = self.shrunk((self.w / 2).max(1), (self.h / 2).max(1));
-        for _ in 0..4 {
-            s = s.shrunk((s.w / 2).max(1), (s.h / 2).max(1));
-        }
-        // Up in two steps, so that no squares show.
-        s.grown(self.w / 8, self.h / 8).grown(self.w, self.h)
-    }
-
     /// Larger, mixing the four nearest pixels, in whole numbers so that it is quick.
     pub fn grown(&self, w: i32, h: i32) -> Surface {
         let mut out = Surface::new(w, h);
@@ -396,6 +402,7 @@ impl Surface {
         }
     }
 
+    /// Makes round corners that are see-through outside.
     pub fn cut_corners(&mut self, r: Rect, radius: f32) {
         let n = (radius.ceil() as i32).min(r.w / 2).min(r.h / 2);
         for y in 0..n {
@@ -528,6 +535,18 @@ mod tests {
         s.draw(&t, Rect::new(-3, -3, 99, 99), -4, 7, 0.5);
         s.clear(Rect::new(20, 20, 5, 5), 1);
         assert_eq!(s.px.len(), 100);
+    }
+
+    #[test]
+    fn a_sheen_keeps_the_shape() {
+        let mut s = Surface::new(20, 20);
+        s.round(s.bounds(), 10.0, 0xff20_2020);
+        let old = s.clone();
+        s.sheen(s.bounds(), 0.0, color(0xffffff, 0.2));
+        assert_eq!(s.at(0, 0), 0);
+        assert!(s.at(10, 10) & 255 > 0x40);
+        let same = |a: u32, b: u32| (a >> 24).abs_diff(b >> 24) <= 2;
+        assert!(s.px.iter().zip(&old.px).all(|(a, b)| same(*a, *b)));
     }
 
     #[test]

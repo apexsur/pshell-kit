@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An app in a window of its own, on any Wayland desktop: GNOME, KDE, Sway, Phosh, pShellMaterial itself.
+//! An app in a window of its own, on any Wayland desktop: GNOME, KDE, Sway, Phosh, pShell itself.
 //!
 //! Draws the whole page with [`Page`] into shared memory and hands it to the compositor. A mouse, a finger
 //! and a keyboard work; the keyboard's layout comes from the compositor and is read with KBVM.
@@ -185,32 +185,34 @@ pub fn run(app: Box<dyn App>, o: Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The theme, from pShellMaterial's own settings where it is there, so that the app looks like the
+/// The theme, from pShell's own settings where it is there, so that the app looks like the
 /// shell around it; and how large text is.
 fn look(own: &Settings) -> (Theme, f32) {
     let state = std::env::var("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|_| ".".into());
-    let file = state.join("pshellmaterial/settings.json");
+    let file = ["pshell", "pshellmaterial"] // its name now, and before
+        .map(|d| state.join(d).join("settings.json"))
+        .into_iter()
+        .find(|f| f.is_file())
+        .unwrap_or_default();
     let shell = file
         .is_file()
         .then(|| Settings::load(&file, serde_json::Map::new()));
     let s = shell.as_ref().unwrap_or(own);
-    let style = if s.str("style").is_empty() {
-        "tonal"
-    } else {
-        s.str("style")
+    // Without pShell, and until something else is chosen: dark steel.
+    let style = match s.str("style") {
+        "" => "harpia",
+        style => style,
     };
+    let dark = s.on("dark") || !s.all.contains_key("dark");
     let font = if s.num("fontScale") > 0.0 {
         s.num("fontScale")
     } else {
         1.0
     };
-    (
-        Theme::new(s.seed(), s.on("dark"), style),
-        font.clamp(0.8, 1.5),
-    )
+    (Theme::new(s.seed(), dark, style), font.clamp(0.8, 1.5))
 }
 
 struct Buffer {

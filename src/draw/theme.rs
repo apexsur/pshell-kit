@@ -212,10 +212,69 @@ pub struct Theme {
     pub text: u32,
     pub text_dim: u32,
     pub outline: u32,
+    /// The face of a card, lighter than the page it lies on.
+    pub plate: u32,
+    /// The light falling on a page, and on a wallpaper: at the top, a third down, and below.
+    pub sky: [u32; 3],
+    /// What is on or comes first is bright metal: its colour where the light hits it, in the middle, and at
+    /// the far end. The middle is `primary`.
+    pub lit: [u32; 3],
+}
+
+/// Harpia, the look of apex.sur: dark steel and light steel, with no colour from the wallpaper.
+fn harpia(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            dark,
+            primary: 0xcfdae4,
+            on_primary: 0x12161a,
+            primary_container: 0x3d4a57,
+            on_primary_container: 0xf4f7fa,
+            secondary_container: 0x36414c,
+            on_secondary_container: 0xf4f7fa,
+            tertiary: 0x9fbadb,
+            tertiary_container: 0x2c3b4a,
+            surface: 0x0f1317,
+            container: 0x1b2026,
+            container_high: 0x2a3037,
+            container_highest: 0x3b444d,
+            text: 0xf4f7fa,
+            text_dim: 0xaeb9c4,
+            outline: 0x4c5661,
+            plate: 0x23292f,
+            sky: [0x2a323a, 0x14181c, 0x0b0d10],
+            lit: [0xf4f7fa, 0xcfdae4, 0xa9b9c8],
+        }
+    } else {
+        Theme {
+            dark,
+            primary: 0x2c3742,
+            on_primary: 0xf4f7fa,
+            primary_container: 0xc6d3df,
+            on_primary_container: 0x14191e,
+            secondary_container: 0xd3dde6,
+            on_secondary_container: 0x1b2228,
+            tertiary: 0x3f5a75,
+            tertiary_container: 0xcbdbea,
+            surface: 0xe9eef2,
+            container: 0xf3f6f8,
+            container_high: 0xfafbfc,
+            container_highest: 0xd9e1e8,
+            text: 0x12161a,
+            text_dim: 0x4c5863,
+            outline: 0xb3bfca,
+            plate: 0xfafbfc,
+            sky: [0xf8fafb, 0xe9eef2, 0xdde4ea],
+            lit: [0x4b5966, 0x2c3742, 0x1a2128],
+        }
+    }
 }
 
 impl Theme {
     pub fn new(seed: u32, dark: bool, style: &str) -> Theme {
+        if style == "harpia" {
+            return harpia(dark);
+        }
         let cam = Cam::new();
         let hue = cam.hct(seed)[0];
         // hue shift and chroma of: primary, secondary, neutral, neutral variant, tertiary
@@ -268,6 +327,9 @@ impl Theme {
             text: c(2, 10.0, 90.0),
             text_dim: c(3, 30.0, 80.0),
             outline: c(3, 80.0, 30.0),
+            plate: c(2, 99.0, 16.0),
+            sky: [c(2, 99.0, 20.0), c(2, 95.0, 9.0), c(2, 91.0, 5.0)],
+            lit: [c(0, 48.0, 94.0), c(0, 40.0, 80.0), c(0, 30.0, 70.0)],
         }
     }
 }
@@ -311,6 +373,7 @@ mod tests {
                 t.text_dim,
                 t.outline,
             ];
+            assert_eq!(t.lit[1], t.primary, "bright metal is the main colour");
             for (g, w) in got.iter().zip(&want) {
                 assert!(
                     [16, 8, 0]
@@ -320,6 +383,64 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod harpia_tests {
+    use super::*;
+
+    /// How far apart two colours are to read, as the web's accessibility rules measure it.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let y = |c: u32| {
+            let l = |s: u32| to_linear((c >> s & 255) as f64) / 100.0;
+            0.2126 * l(16) + 0.7152 * l(8) + 0.0722 * l(0) + 0.05
+        };
+        let (a, b) = (y(a), y(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn everything_can_be_read() {
+        for dark in [true, false] {
+            for style in [
+                "harpia",
+                "tonal",
+                "vibrant",
+                "expressive",
+                "neutral",
+                "mono",
+            ] {
+                let t = Theme::new(0x4285f4, dark, style);
+                for (what, ink, on, least) in [
+                    ("text", t.text, t.plate, 7.0),
+                    ("dim text", t.text_dim, t.plate, 4.5),
+                    ("text on the page", t.text, t.sky[0], 7.0),
+                    ("dim text on the page", t.text_dim, t.sky[0], 4.5),
+                    ("on bright metal", t.on_primary, t.lit[0], 4.5),
+                    ("on its far end", t.on_primary, t.lit[2], 4.5),
+                    (
+                        "on a chosen row",
+                        t.on_secondary_container,
+                        t.secondary_container,
+                        4.5,
+                    ),
+                ] {
+                    let c = contrast(ink, on);
+                    assert!(c >= least, "{style}, dark {dark}: {what} {c:.1}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn harpia_takes_no_colour_from_the_seed() {
+        let (a, b) = (
+            Theme::new(0x4285f4, true, "harpia"),
+            Theme::new(0xff0000, true, "harpia"),
+        );
+        assert_eq!((a.primary, a.plate, a.sky), (b.primary, b.plate, b.sky));
+        assert_eq!(a.lit[1], a.primary);
     }
 }
 

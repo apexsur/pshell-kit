@@ -129,7 +129,10 @@ impl Roll {
         let keep = (-2.0 * dt).exp();
         self.x += self.v * (1.0 - keep) / 2.0;
         self.v *= keep;
-        if self.v.abs() < 20.0 {
+        if self.x < 0.0 || self.x > self.max {
+            // Into an end at full speed: the spring there takes most of it.
+            self.v *= 0.3;
+        } else if self.v.abs() < 20.0 {
             self.v = 0.0;
         }
     }
@@ -196,6 +199,24 @@ mod tests {
         r.drag(100.0);
         r.drag(100.0);
         assert!(r.x < 700.0);
+    }
+
+    #[test]
+    fn a_fling_goes_a_little_past_the_end() {
+        for dt in [0.004, 0.016, 0.03] {
+            let mut r = Roll {
+                v: 6000.0,
+                max: 500.0,
+                ..Default::default()
+            };
+            let mut most: f32 = 0.0;
+            for _ in 0..600 {
+                r.step(dt);
+                most = most.max(r.x);
+            }
+            assert!((505.0..720.0).contains(&most), "{dt} {most}");
+            assert_eq!((r.x, r.moving()), (500.0, false));
+        }
     }
 
     #[test]

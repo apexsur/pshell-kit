@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A whole page of an app, drawn at once: the title and its buttons, the body, the side where there is
-//! room, the foot, a dialog and the round button. pShellMaterial draws the same parts on layers of its own;
+//! room, the foot, a dialog and the round button. pShell draws the same parts on layers of its own;
 //! this is for a window, which can afford to draw everything again.
 
 use crate::app::{Item, Look, View};
+use crate::draw::steel;
 use crate::draw::surface::{Rect, Surface};
 use crate::draw::text::{Text, Weight};
 use crate::draw::theme::Theme;
-use crate::pen::{Hit, PAD, Pen, What, joins, solid};
+use crate::pen::{self, Hit, PAD, Pen, What, gap, joins, solid};
 
 #[derive(Default)]
 pub struct Page {
@@ -64,10 +65,11 @@ impl Page {
             f,
             focus: self.focus,
             cursor: self.cursor,
+            knob: None,
         };
         let v = &self.view;
         let pad = px(if wide { 24.0 } else { PAD - 2.0 });
-        let top = px(64.0);
+        let top = px(pen::head(v, area.h as f32 / k));
         let foot = if v.foot.is_empty() && v.said.is_empty() {
             0
         } else {
@@ -96,51 +98,17 @@ impl Page {
             Rect::new(side + (room - w) / 2, top, w, area.h - top - foot)
         };
         let dark = v.picture.is_some();
-        let (back, ink) = if dark {
-            (0xff00_0000, 0xffffff)
+        let ink = if dark { 0xffffff } else { theme.text };
+        if dark {
+            s.clear(area, 0xff00_0000);
         } else {
-            (solid(theme.surface), theme.text)
-        };
-        let mut hits = vec![];
-        s.clear(area, back);
+            steel::page(s, area, area.h * 3 / 5, theme);
+        }
 
         // --- the title and its buttons
-        let mid = px(32.0);
-        let d = px(48.0);
-        let mut x = pad;
-        if v.back {
-            let b = Rect::new(px(4.0), mid - d / 2, d, d);
-            pen.glyph(s, "arrow_back", 24.0, b.x + d / 2, mid, ink);
-            hits.push(hit(b, What::Back, false));
-            x = px(60.0);
-        }
-        let mut right = area.w - px(8.0);
-        self.close_at = None;
-        if self.close {
-            right -= d;
-            pen.glyph(s, "close", 24.0, right + d / 2, mid, ink);
-            self.close_at = Some(Rect::new(right, mid - d / 2, d, d));
-        }
-        for (g, m) in v.actions.iter().rev() {
-            right -= d;
-            pen.glyph(s, g, 24.0, right + d / 2, mid, ink);
-            hits.push(hit(
-                Rect::new(right, mid - d / 2, d, d),
-                What::Tap(*m),
-                false,
-            ));
-        }
-        pen.say(
-            s,
-            x,
-            mid + (8.0 * f) as i32,
-            right - x - px(8.0),
-            22.0,
-            &v.title,
-            ink,
-            Weight::Medium,
-            false,
-        );
+        let own = self.close.then_some("close");
+        let (mut hits, at) = pen.bar(s, v, area, pad, own, true);
+        self.close_at = at;
 
         // --- the side, scrolled on its own
         self.side_view = Rect::new(0, top, side, area.h - foot - top);
@@ -150,7 +118,6 @@ impl Page {
             self.side_max = (total - self.side_view.h).max(0) as f32;
             self.side_scroll = self.side_scroll.clamp(0.0, self.side_max);
             let mut pic = Surface::new(side, self.side_view.h.max(1));
-            pic.clear(pic.bounds(), back);
             let at = self.side_scroll as i32;
             let mut mine = vec![];
             for (i, it) in v.side.iter().enumerate() {
@@ -167,15 +134,8 @@ impl Page {
         if foot > 0 {
             let r = Rect::new(0, area.h - foot, area.w, foot);
             let steps = v.steps.1 > 0;
-            if !dark {
-                s.clear(
-                    r,
-                    solid(if steps {
-                        theme.surface
-                    } else {
-                        theme.container
-                    }),
-                );
+            if !dark && !steps {
+                foot_line(s, r, theme, k);
             }
             let w = if v.foot.is_empty() { 0 } else { r.w - 2 * pad };
             if !v.said.is_empty() {
@@ -258,7 +218,6 @@ impl Page {
             hits.push(hit(viewport, What::Wall, false));
         } else if viewport.w > 0 && viewport.h > 0 {
             let mut body = Surface::new(viewport.w, viewport.h);
-            body.clear(body.bounds(), back);
             let at = self.scroll as i32;
             let mut mine = vec![];
             let mut shown: Option<(usize, usize)> = None;
@@ -276,20 +235,7 @@ impl Page {
             hits.extend(within(mine, viewport, viewport.x, viewport.y));
         }
         if let Some((g, t)) = &v.empty {
-            let (cx, cy) = (viewport.x + viewport.w / 2, viewport.y + viewport.h * 2 / 5);
-            pen.glyph(s, g, 48.0, cx, cy - px(24.0), theme.text_dim);
-            let y = cy + px(28.0);
-            pen.say(
-                s,
-                viewport.x,
-                y,
-                viewport.w,
-                16.0,
-                t,
-                theme.text_dim,
-                Weight::Regular,
-                true,
-            );
+            pen.nothing(s, g, t, viewport);
         }
 
         // --- something to answer first
@@ -302,19 +248,17 @@ impl Page {
                 + (28.0 * f) as i32
                 + heights.iter().sum::<i32>()
                 + q.body.len() as i32 * px(8.0);
+            // Near the top when it has something to type in, as a keyboard may come up.
+            let types = q.body.iter().any(|i| matches!(i, Item::Field { .. }));
+            let middle = (area.h - high).max(0) / 2;
             let r = Rect::new(
                 (area.w - w) / 2,
-                px(40.0).min((area.h - high).max(0) / 2),
+                if types { px(40.0).min(middle) } else { middle },
                 w,
                 high,
             );
-            s.fill(area, 0x6600_0000);
-            let face = if theme.dark {
-                theme.container_high
-            } else {
-                theme.surface
-            };
-            s.round(r, 28.0 * k, solid(face));
+            s.fill(area, 0x9900_0000);
+            pen.sheet(s, r);
             hits.push(hit(area, What::Leave, false));
             hits.push(hit(r, What::Wall, false));
             let mut y = r.y + px(24.0);
@@ -324,10 +268,10 @@ impl Page {
                 x,
                 y + (20.0 * f) as i32,
                 inner,
-                20.0,
+                21.0,
                 &q.title,
                 theme.text,
-                Weight::Medium,
+                Weight::Strong,
                 false,
             );
             y += (28.0 * f) as i32 + px(8.0);
@@ -350,16 +294,7 @@ impl Page {
         } else if let Some((g, m)) = v.fab {
             let d = px(60.0);
             let r = Rect::new(area.w - d - px(20.0), area.h - d - px(16.0) - foot, d, d);
-            s.shadow(r, 18.0 * k, 5.0 * k, 2, 0.35);
-            s.round(r, 18.0 * k, solid(theme.primary_container));
-            pen.glyph(
-                s,
-                g,
-                26.0,
-                r.x + d / 2,
-                r.y + d / 2,
-                theme.on_primary_container,
-            );
+            pen.floating(s, g, r);
             hits.push(hit(r, What::Tap(m), false));
         }
         self.viewport = viewport;
@@ -408,6 +343,15 @@ fn hit(r: Rect, what: What, body: bool) -> Hit {
     }
 }
 
+/// The line between the body and the buttons that stay below it.
+pub fn foot_line(s: &mut Surface, r: Rect, t: &Theme, k: f32) {
+    let c = crate::draw::surface::color(t.text, if t.dark { 0.10 } else { 0.14 });
+    s.fill(
+        Rect::new(r.x, r.y, r.w, (k * 0.6).round().max(1.0) as i32),
+        c,
+    );
+}
+
 /// Where each item goes, whether it joins those around it, and how tall all are.
 type Places = Vec<(Rect, (bool, bool))>;
 
@@ -421,7 +365,7 @@ fn lay(pen: &mut Pen, items: &[Item], w: i32, px: impl Fn(f32) -> i32) -> (i32, 
             items.get(i + 1).is_none_or(|n| !joins(n)),
         );
         places.push((Rect::new(0, y, w, high), e));
-        y += high + if joins(it) && !e.1 { px(2.0) } else { px(8.0) };
+        y += high + px(gap(it, e.1));
     }
     (y + px(8.0), places)
 }
@@ -454,7 +398,7 @@ pub fn picture(mut app: Box<dyn crate::app::App>, size: (i32, i32), k: f32) -> S
     let mut page = Page::default();
     page.show(app.view(&cx));
     let mut s = Surface::new((size.0 as f32 * k) as i32, (size.1 as f32 * k) as i32);
-    let theme = Theme::new(0x4285f4, false, "tonal");
+    let theme = Theme::new(0, true, "harpia");
     let mut text = Text::new().expect("fonts");
     page.draw(
         &mut s,

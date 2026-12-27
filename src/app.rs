@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What an app is: it describes what it shows as a [`View`] and answers to taps. pShellMaterial lays that
+//! What an app is: it describes what it shows as a [`View`] and answers to taps. pShell lays that
 //! out inside the shell; [`crate::window`] does on any other desktop. Anything slow has to go through
 //! [`Cx::work`], which does it on a thread.
 
@@ -118,7 +118,7 @@ pub enum Item {
         foot: String,
     },
     Gap(f32),
-    /// A symbol on a wavy badge. `big` makes it the large picture at the start and end of the setup;
+    /// A symbol on a bright badge. `big` makes it the large picture at the start and end of the setup;
     /// "logo" there is the device's own logo.
     Art {
         glyph: &'static str,
