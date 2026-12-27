@@ -448,20 +448,9 @@ pub fn switch_at(s: &mut Surface, r: Rect, v: f32, t: &Theme, k: f32) {
 /// large card that starts About. `from` is where the first begins at the sides, and `step` how far apart they
 /// are, both parts of the width that a phone held upright has.
 pub fn blades(s: &mut Surface, t: &Theme, from: f32, step: f32) {
-    blades_before(s, t, from, step, |_| ());
-}
-/// The same, with something that stands between the sky and the first blade.
-pub fn blades_before(
-    s: &mut Surface,
-    t: &Theme,
-    from: f32,
-    step: f32,
-    between: impl FnOnce(&mut Surface),
-) {
     let (w, h) = (s.w as f32, s.h as f32);
-    // On a wide screen they stay the size they have on a tall one.
-    let unit = w.min(h * 0.62).max(1.0);
-    let (from, step, slope) = (from * unit, step * unit, 0.447);
+    let unit = blade_unit(w, h);
+    let step = step * unit;
     let mid = w / 2.0;
     let fold = (unit * 0.022).max(1.0);
     let line = (unit * 0.0045).max(1.0);
@@ -502,8 +491,7 @@ pub fn blades_before(
         let v = p.map(|v| (v + n * 3.2 + 0.5).clamp(0.0, 255.0) as u32);
         0xff00_0000 | v[0] << 16 | v[1] << 8 | v[2]
     };
-    let begins =
-        |fx: f32| from + mid.min(unit / 2.0) * slope - (fx * fx + fold * fold).sqrt() * slope;
+    let begins = |fx: f32| blade_top(w, h, from, fx + mid);
     let lowest = (begins(0.0).ceil() as i32 + 1).clamp(0, s.h);
     for y in 0..lowest {
         let above = lay(&sky[0], &sky[1], smooth((y as f32 + 0.5) / h * 1.6));
@@ -511,7 +499,6 @@ pub fn blades_before(
             s.px[(y * s.w + x) as usize] = grain(above);
         }
     }
-    between(s);
     for y in 0..s.h {
         let fy = y as f32 + 0.5;
         for x in 0..s.w {
@@ -561,6 +548,17 @@ pub fn blades_before(
             s.px[i] = grain(p);
         }
     }
+}
+
+/// On a wide screen the blades stay the size they have on a tall one.
+fn blade_unit(w: f32, h: f32) -> f32 {
+    w.min(h * 0.62).max(1.0)
+}
+/// How far down the first of the `blades` begins at `x`, on a picture of this size: for what stands behind it.
+pub fn blade_top(w: f32, h: f32, from: f32, x: f32) -> f32 {
+    let (unit, slope, x) = (blade_unit(w, h), 0.447, x - w / 2.0);
+    let fold = (unit * 0.022).max(1.0);
+    from * unit + (w.min(unit) / 2.0 - (x * x + fold * fold).sqrt()) * slope
 }
 
 /// How far a point is from the line that draws a numeral, in a box `w` wide and `h` high.
